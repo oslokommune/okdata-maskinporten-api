@@ -1,4 +1,5 @@
 import os
+from datetime import datetime
 from unittest.mock import patch
 
 import pytest
@@ -6,17 +7,24 @@ import requests_mock
 from boto3.dynamodb.conditions import Key
 from freezegun import freeze_time
 
-from maskinporten_api.audit import _slack_message_payload
+from maskinporten_api.audit import _slack_message_payload, _unapproved_client_payload
 from maskinporten_api.auto_rotate import clients_to_rotate
 from maskinporten_api.maskinporten_client import EnvConfig, _jwk_ensure_use_sig
 from maskinporten_api.permissions import client_resource_name
 from resources import maskinporten
 from test.mock_utils import mock_access_token_generation_requests
-from test.resources.conftest import get_mock_user, valid_client_token, team_id
+from test.resources.conftest import (
+    get_mock_user,
+    idporten_client_response,
+    preapprove,
+    team_id,
+    valid_client_token,
+)
 
 CLIENTS_ENDPOINT = EnvConfig("dig", "test").maskinporten_clients_endpoint
 OKDATA_PERMISSION_API_URL = os.environ["OKDATA_PERMISSION_API_URL"]
 SLACK_WEBHOOK_URL = "http://hooks.slack.arpa/services/123"
+PRE_APPROVAL_WEBHOOK_URL = "http://hooks.slack.arpa/services/456"
 
 
 def test_jwk_ensure_use_sig():
@@ -405,6 +413,204 @@ def test_create_client_unknown_scopes(
         f"Unknown scopes for provider '{provider}': '{unknown}'"
     )
     assert not create_client_matcher.called
+
+
+def test_create_client_preapproved(
+    maskinporten_create_client_body,
+    maskinporten_create_client_response,
+    user_team_response,
+    mock_authorizer,
+    mock_ssm,
+    mock_client,
+    mock_dynamodb,
+    pre_approval_in_test,
+):
+    preapprove(mock_dynamodb, maskinporten_create_client_body["scopes"])
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+        rm.post(CLIENTS_ENDPOINT, json=maskinporten_create_client_response)
+        rm.get(
+            f"{OKDATA_PERMISSION_API_URL}/teams/{team_id}",
+            json=user_team_response,
+        )
+        rm.post(f"{OKDATA_PERMISSION_API_URL}/permissions")
+        slack_matcher = rm.post(SLACK_WEBHOOK_URL)
+        alert_matcher = rm.post(PRE_APPROVAL_WEBHOOK_URL)
+
+        res = mock_client.post(
+            "/clients",
+            json=maskinporten_create_client_body,
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    assert res.status_code == 201
+    assert "keys_allowed_from" not in res.json()
+    # Only the ordinary notification is sent.
+    assert not alert_matcher.called
+    assert slack_matcher.call_count == 1
+    assert slack_matcher.last_request.json()["blocks"][0]["text"]["text"] == (
+        "Client created"
+    )
+
+
+# A Tuesday at 10:00 local time.
+@freeze_time("2026-11-24T09:00:00+00:00")
+def test_create_client_not_preapproved(
+    maskinporten_create_client_body,
+    maskinporten_create_client_response,
+    user_team_response,
+    mock_authorizer,
+    mock_ssm,
+    mock_client,
+    mock_dynamodb,
+    pre_approval_in_test,
+):
+    # Pre-approved for something, but not for the scope in question.
+    preapprove(mock_dynamodb, ["krr:global/kontaktinformasjon.read"])
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+        rm.post(CLIENTS_ENDPOINT, json=maskinporten_create_client_response)
+        rm.get(
+            f"{OKDATA_PERMISSION_API_URL}/teams/{team_id}",
+            json=user_team_response,
+        )
+        rm.post(f"{OKDATA_PERMISSION_API_URL}/permissions")
+        slack_matcher = rm.post(SLACK_WEBHOOK_URL)
+        alert_matcher = rm.post(PRE_APPROVAL_WEBHOOK_URL)
+
+        res = mock_client.post(
+            "/clients",
+            json=maskinporten_create_client_body,
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+        request_log = [(r.method, r.url.rstrip("/")) for r in rm.request_history]
+
+    assert res.status_code == 201
+    # The waiting period counts from when the client was created at Digdir.
+    assert res.json()["keys_allowed_from"] == "2021-09-16T10:20:43+02:00"
+
+    assert alert_matcher.call_count == 1
+    assert alert_matcher.last_request.json() == _unapproved_client_payload(
+        "foobar",
+        "janedoe",
+        "DIG - okdata-foobar-freg-testing - test",
+        "test",
+        ["folkeregister:deling/offentligmedhjemmel"],
+        datetime.fromisoformat("2026-11-25T10:00:00+01:00"),
+    )
+    assert slack_matcher.call_count == 1
+    assert slack_matcher.last_request.json()["blocks"][0]["text"]["text"] == (
+        "Client created"
+    )
+    # The alert must be out before the client is created.
+    assert request_log.index(("POST", PRE_APPROVAL_WEBHOOK_URL)) < request_log.index(
+        ("POST", CLIENTS_ENDPOINT)
+    )
+
+
+def test_create_client_not_preapproved_alert_fails(
+    maskinporten_create_client_body,
+    user_team_response,
+    mock_authorizer,
+    mock_ssm,
+    mock_client,
+    mock_dynamodb,
+    pre_approval_in_test,
+):
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+        create_client_matcher = rm.post(CLIENTS_ENDPOINT, json={})
+        rm.get(
+            f"{OKDATA_PERMISSION_API_URL}/teams/{team_id}",
+            json=user_team_response,
+        )
+        rm.post(PRE_APPROVAL_WEBHOOK_URL, status_code=500)
+
+        res = mock_client.post(
+            "/clients",
+            json=maskinporten_create_client_body,
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    assert res.status_code == 500
+    assert "No client was created" in res.json()["message"]
+    assert not create_client_matcher.called
+
+
+def test_create_client_idporten_not_preapproved(
+    idporten_create_client_body,
+    idporten_create_client_response,
+    user_team_response,
+    mock_authorizer,
+    mock_ssm,
+    mock_client,
+    mock_dynamodb,
+    pre_approval_in_test,
+):
+    # Pre-approved for a scope, but not for ID-porten.
+    preapprove(mock_dynamodb, ["folkeregister:deling/offentligmedhjemmel"])
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+        rm.post(CLIENTS_ENDPOINT, json=idporten_create_client_response)
+        rm.get(
+            f"{OKDATA_PERMISSION_API_URL}/teams/{team_id}",
+            json=user_team_response,
+        )
+        rm.post(f"{OKDATA_PERMISSION_API_URL}/permissions")
+        rm.post(SLACK_WEBHOOK_URL)
+        alert_matcher = rm.post(PRE_APPROVAL_WEBHOOK_URL)
+
+        res = mock_client.post(
+            "/clients",
+            json=idporten_create_client_body,
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    assert res.status_code == 201
+    assert "keys_allowed_from" in res.json()
+
+    assert alert_matcher.call_count == 1
+    alert = alert_matcher.last_request.json()
+    assert alert["blocks"][0]["text"]["text"] == "Ny klient uten forhåndsgodkjenning"
+    assert alert["blocks"][2]["text"]["text"] == "*Ikke forhåndsgodkjent:*\nID-porten"
+
+
+def test_create_client_idporten_preapproved(
+    idporten_create_client_body,
+    idporten_create_client_response,
+    user_team_response,
+    mock_authorizer,
+    mock_ssm,
+    mock_client,
+    mock_dynamodb,
+    pre_approval_in_test,
+):
+    preapprove(mock_dynamodb, idporten=True)
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+        rm.post(CLIENTS_ENDPOINT, json=idporten_create_client_response)
+        rm.get(
+            f"{OKDATA_PERMISSION_API_URL}/teams/{team_id}",
+            json=user_team_response,
+        )
+        rm.post(f"{OKDATA_PERMISSION_API_URL}/permissions")
+        slack_matcher = rm.post(SLACK_WEBHOOK_URL)
+        alert_matcher = rm.post(PRE_APPROVAL_WEBHOOK_URL)
+
+        res = mock_client.post(
+            "/clients",
+            json=idporten_create_client_body,
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    assert res.status_code == 201
+    assert "keys_allowed_from" not in res.json()
+    assert not alert_matcher.called
+    assert slack_matcher.call_count == 1
 
 
 def test_list_clients(
@@ -931,6 +1137,143 @@ def test_create_client_key_return_to_client(
     assert audit_notify_matcher.last_request.json() == _slack_message_payload(
         "Client key added", client["client_name"], env, client["scopes"]
     )
+
+
+# The client in `maskinporten_get_client_response` was created on Wednesday
+# 2021-09-15 at 10:20 local time.
+@pytest.mark.parametrize(
+    "now,preapproved,allowed",
+    [
+        # In the waiting period.
+        ("2021-09-15T12:00:00+02:00", False, False),
+        ("2021-09-16T10:20:00+02:00", False, False),
+        # In the waiting period, but pre-approved.
+        ("2021-09-15T12:00:00+02:00", True, True),
+        # The waiting period is over.
+        ("2021-09-16T10:21:00+02:00", False, True),
+    ],
+)
+def test_create_client_key_waiting_period(
+    now,
+    preapproved,
+    allowed,
+    maskinporten_create_client_key_response,
+    maskinporten_get_client_response,
+    maskinporten_list_client_keys_response,
+    user_team_response,
+    mock_authorizer,
+    mock_ssm,
+    mock_client,
+    mock_dynamodb,
+    pre_approval_in_test,
+):
+    client_id = "d1427568-1eba-1bf2-59ed-1c4af065f30e"
+
+    if preapproved:
+        preapprove(mock_dynamodb, maskinporten_get_client_response["scopes"])
+
+    with freeze_time(now), requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+
+        rm.post(SLACK_WEBHOOK_URL)
+        rm.get(
+            f"{CLIENTS_ENDPOINT}/{client_id}",
+            json=maskinporten_get_client_response,
+        )
+        rm.get(
+            f"{CLIENTS_ENDPOINT}/{client_id}/jwks",
+            json=maskinporten_list_client_keys_response,
+        )
+        create_key_matcher = rm.post(
+            f"{CLIENTS_ENDPOINT}/{client_id}/jwks",
+            json=maskinporten_create_client_key_response,
+        )
+        permissions_matcher = rm.get(
+            "{}/permissions/{}".format(
+                OKDATA_PERMISSION_API_URL, client_resource_name("test", client_id)
+            ),
+            json=[{"teams": [user_team_response["name"]]}],
+        )
+        rm.get(
+            f"{OKDATA_PERMISSION_API_URL}/teams/name/{user_team_response['name']}",
+            json=user_team_response,
+        )
+
+        res = mock_client.post(
+            f"/clients/test/{client_id}/keys",
+            json={},
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    if allowed:
+        assert res.status_code == 201
+        assert create_key_matcher.called
+    else:
+        assert res.status_code == 409
+        assert res.json()["message"] == (
+            "Keys can't be created for this client until 2021-09-16 10:20, since "
+            "it isn't pre-approved for its team. Contact Dataspeilet to get the "
+            "team pre-approved."
+        )
+        assert not create_key_matcher.called
+
+    # The team is only looked up for clients in their waiting period.
+    assert permissions_matcher.called == (now < "2021-09-16T10:21")
+
+
+@pytest.mark.parametrize("preapproved", [False, True])
+# Half an hour after the client in `idporten_client_response` was created.
+@freeze_time("2024-01-01T20:30:00+00:00")
+def test_create_client_key_waiting_period_idporten(
+    preapproved,
+    maskinporten_create_client_key_response,
+    maskinporten_list_client_keys_response,
+    user_team_response,
+    mock_authorizer,
+    mock_ssm,
+    mock_client,
+    mock_dynamodb,
+    pre_approval_in_test,
+):
+    client_id = "d1427568-1eba-1bf2-59ed-1c4af065f30e"
+    client = idporten_client_response(client_id, "my-team-idporten-testing")
+
+    # Being pre-approved for the client's scopes isn't enough, as ID-porten
+    # clients are pre-approved as a whole.
+    preapprove(mock_dynamodb, client["scopes"], idporten=preapproved)
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+
+        rm.post(SLACK_WEBHOOK_URL)
+        rm.get(f"{CLIENTS_ENDPOINT}/{client_id}", json=client)
+        rm.get(
+            f"{CLIENTS_ENDPOINT}/{client_id}/jwks",
+            json=maskinporten_list_client_keys_response,
+        )
+        create_key_matcher = rm.post(
+            f"{CLIENTS_ENDPOINT}/{client_id}/jwks",
+            json=maskinporten_create_client_key_response,
+        )
+        rm.get(
+            "{}/permissions/{}".format(
+                OKDATA_PERMISSION_API_URL, client_resource_name("test", client_id)
+            ),
+            json=[{"teams": [user_team_response["name"]]}],
+        )
+        rm.get(
+            f"{OKDATA_PERMISSION_API_URL}/teams/name/{user_team_response['name']}",
+            json=user_team_response,
+        )
+
+        res = mock_client.post(
+            f"/clients/test/{client_id}/keys",
+            json={},
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    assert res.status_code == (201 if preapproved else 409)
+    assert create_key_matcher.called == preapproved
 
 
 def test_create_client_key_too_many_keys(

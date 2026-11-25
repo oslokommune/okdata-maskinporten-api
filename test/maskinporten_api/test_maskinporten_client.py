@@ -49,13 +49,13 @@ def test_capitalize_first():
 
 def test_make_client_name(maskinporten_client):
     assert (
-        maskinporten_client._make_client_name(
+        maskinporten_client.make_client_name(
             "test", "Skjemautvikling", "krr", "dvd-nae-fagprosess"
         )
         == "DIG - okdata-skjemautvikling-krr-dvd-nae-fagprosess - test"
     )
     assert (
-        maskinporten_client._make_client_name(
+        maskinporten_client.make_client_name(
             "test", "Skjemautvikling", "krr", "DVD NAE Fagprosess"
         )
         == "DIG - okdata-skjemautvikling-krr-dvd-nae-fagprosess - test"
@@ -64,19 +64,19 @@ def test_make_client_name(maskinporten_client):
 
 def test_make_idporten_client_name(maskinporten_client):
     assert (
-        maskinporten_client._make_client_name(
+        maskinporten_client.make_client_name(
             "prod", "Skjemautvikling", "idporten", "Dine skjemaer"
         )
         == "Oslo kommune - Dine skjemaer"
     )
     assert (
-        maskinporten_client._make_client_name(
+        maskinporten_client.make_client_name(
             "test", "Skjemautvikling", "idporten", "dine skjemaer"
         )
         == "Oslo kommune - Dine skjemaer - test"
     )
     assert (
-        maskinporten_client._make_client_name(
+        maskinporten_client.make_client_name(
             "test", "Skjemautvikling", "idporten", "Dine Skjemaer"
         )
         == "Oslo kommune - Dine Skjemaer - test"

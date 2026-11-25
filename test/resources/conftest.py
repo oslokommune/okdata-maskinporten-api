@@ -210,6 +210,24 @@ def user_team_response():
 
 
 @pytest.fixture
+def pre_approval_in_test(monkeypatch):
+    """Let pre-approval apply to Maskinporten's test environment, as in dev."""
+    monkeypatch.setenv("PRE_APPROVAL_ENV", "test")
+
+
+def preapprove(dynamodb, scopes=(), idporten=False):
+    """Pre-approve the team `team_id` for `scopes` and possibly ID-porten."""
+    dynamodb.Table("maskinporten-team-scopes").put_item(
+        Item={
+            "TeamId": team_id,
+            "TeamName": "foobar",
+            "Idporten": idporten,
+            "Scopes": list(scopes),
+        }
+    )
+
+
+@pytest.fixture
 def mock_authorizer(monkeypatch):
     def has_access(self, bearer_token, scope, resource_name=None, use_whitelist=False):
         for user in mock_user_pool:

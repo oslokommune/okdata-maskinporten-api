@@ -147,7 +147,7 @@ class MaskinportenClient:
     def _capitalize_first(s):
         return s[0].upper() + s[1:] if len(s) > 0 else ""
 
-    def _make_client_name(self, env, team_name, provider, integration):
+    def make_client_name(self, env, team_name, provider, integration):
         """Return a fitting client name.
 
         ID-porten clients receive special treatment since their names are
@@ -178,9 +178,7 @@ class MaskinportenClient:
 
     def create_maskinporten_client(self, env, team_name, provider, integration, scopes):
         params = {
-            "client_name": self._make_client_name(
-                env, team_name, provider, integration
-            ),
+            "client_name": self.make_client_name(env, team_name, provider, integration),
             "description": self._make_client_description(
                 env, team_name, provider, integration
             ),
@@ -211,9 +209,7 @@ class MaskinportenClient:
     ):
         params = {
             "application_type": "web",
-            "client_name": self._make_client_name(
-                env, team_name, provider, integration
-            ),
+            "client_name": self.make_client_name(env, team_name, provider, integration),
             "client_uri": str(client_uri),
             "description": self._make_client_description(
                 env, team_name, provider, integration
