@@ -120,4 +120,13 @@ def mock_dynamodb():
                 "ProviderId": "freg",
             }
         )
+        dynamodb.create_table(
+            TableName="maskinporten-team-scopes",
+            KeySchema=[{"AttributeName": "TeamId", "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": "TeamId", "AttributeType": "S"}],
+            ProvisionedThroughput={
+                "ReadCapacityUnits": 5,
+                "WriteCapacityUnits": 5,
+            },
+        )
         yield dynamodb
