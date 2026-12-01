@@ -27,11 +27,11 @@ botocore==1.43.23
     #   s3transfer
 certifi==2026.10.19
     # via requests
-cffi==2.0.0
+cffi==2.1.1
     # via cryptography
 charset-normalizer==3.4.7
     # via requests
-cryptography==50.0.0
+cryptography==50.0.2
     # via
     #   joserfc
     #   jwcrypto
