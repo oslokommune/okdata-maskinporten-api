@@ -2,7 +2,65 @@ from datetime import date, datetime
 
 import pytest
 
-from maskinporten_api.pre_approval import _holidays, keys_allowed_from
+from maskinporten_api.pre_approval import (
+    _holidays,
+    keys_allowed_from,
+    missing_approvals,
+    pre_approval_env,
+)
+from models import MaskinportenEnvironment
+
+FREG_SCOPE = "folkeregister:deling/offentligmedhjemmel"
+
+
+def test_pre_approval_env(monkeypatch):
+    monkeypatch.setenv("PRE_APPROVAL_ENV", "test")
+    assert pre_approval_env() is MaskinportenEnvironment.test
+
+
+def test_pre_approval_env_invalid(monkeypatch):
+    monkeypatch.setenv("PRE_APPROVAL_ENV", "production")
+
+    with pytest.raises(ValueError):
+        pre_approval_env()
+
+
+def test_missing_approvals(mock_dynamodb):
+    mock_dynamodb.Table("maskinporten-team-scopes").put_item(
+        Item={
+            "TeamId": "team-1",
+            "TeamName": "Team One",
+            "Idporten": False,
+            "Scopes": [FREG_SCOPE],
+        }
+    )
+
+    assert missing_approvals("team-1", "maskinporten", [FREG_SCOPE]) == []
+    assert missing_approvals("team-1", "maskinporten", [FREG_SCOPE, "foo:bar"]) == [
+        "foo:bar"
+    ]
+    assert missing_approvals("team-1", "idporten", ["openid", "profile"]) == [
+        "ID-porten"
+    ]
+
+
+def test_missing_approvals_idporten(mock_dynamodb):
+    mock_dynamodb.Table("maskinporten-team-scopes").put_item(
+        Item={
+            "TeamId": "team-2",
+            "TeamName": "Team Two",
+            "Idporten": True,
+            "Scopes": [],
+        }
+    )
+
+    assert missing_approvals("team-2", "idporten", ["openid", "profile"]) == []
+    assert missing_approvals("team-2", "maskinporten", [FREG_SCOPE]) == [FREG_SCOPE]
+
+
+def test_missing_approvals_unlisted_team(mock_dynamodb):
+    assert missing_approvals("team-3", "maskinporten", [FREG_SCOPE]) == [FREG_SCOPE]
+    assert missing_approvals("team-3", "idporten", ["openid"]) == ["ID-porten"]
 
 
 def test_holidays():

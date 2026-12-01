@@ -49,6 +49,11 @@ Globals:
         KEY_ROTATION_GRACE_PERIOD_SECONDS: "300"
         KEY_DEFAULT_EXPIRATION_DAYS: "90"
         KEY_UNDER_ROTATION_EXPIRATION_DAYS: "30"
+        # The Maskinporten environment where clients need pre-approval for their
+        # keys to be created without a waiting period. Our dev environment has
+        # no access to Maskinporten's production environment, so there the test
+        # environment is used instead.
+        PRE_APPROVAL_ENV: !If [IsProd, prod, test]
         # Weekends and holidays don't count towards this
         KEY_WAITING_PERIOD_HOURS: "24"
 

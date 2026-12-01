@@ -1,15 +1,49 @@
-"""Calculation of the waiting period for keys.
+"""Pre-approval of clients, and the waiting period for those lacking it.
 
-The waiting period is meant for clients that aren't pre-approved for their
-team, to give us time to react before they get keys.
+Each team has a list of scopes that it's pre-approved for, and may also be
+pre-approved for ID-porten clients. The waiting period is meant for clients that
+aren't covered by this, to give us time to react before they get keys.
 """
 
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+import boto3
 from dateutil.easter import easter
 
 from maskinporten_api.util import getenv
+from models import ClientType, MaskinportenEnvironment
+
+
+def pre_approval_env():
+    """Return the Maskinporten environment where pre-approval applies.
+
+    Raise `ValueError` if `PRE_APPROVAL_ENV` isn't a valid environment.
+    """
+    return MaskinportenEnvironment(getenv("PRE_APPROVAL_ENV"))
+
+
+def missing_approvals(team_id, client_type, scopes):
+    """Return what `team_id` isn't pre-approved for in a client.
+
+    The client is of `client_type` and has `scopes`. An empty list means that
+    the client is covered by the team's pre-approvals.
+
+    ID-porten clients are pre-approved as a whole rather than by scope, so for
+    these the missing approval is the client type itself.
+    """
+    dynamodb = boto3.resource("dynamodb", region_name=getenv("AWS_REGION"))
+    team = (
+        dynamodb.Table("maskinporten-team-scopes")
+        .get_item(Key={"TeamId": team_id})
+        .get("Item", {})
+    )
+
+    if client_type == ClientType.idporten:
+        return [] if team.get("Idporten") else ["ID-porten"]
+
+    approved_scopes = team.get("Scopes", [])
+    return [scope for scope in scopes if scope not in approved_scopes]
 
 
 def _holidays(year):
