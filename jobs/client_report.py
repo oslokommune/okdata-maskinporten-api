@@ -3,7 +3,6 @@
 import logging
 import os
 from dataclasses import dataclass
-from itertools import chain
 
 import requests
 from aws_xray_sdk.core import patch_all, xray_recorder
@@ -100,7 +99,7 @@ def _client_teams(client, env):
             raise ClientMissingPermissionsWarning(client_id, client_name)
         raise
 
-    team_names = set(chain(*[p["teams"] for p in permissions]))
+    team_names = {*p["teams"] for p in permissions}
 
     if not team_names:
         raise ClientMissingTeamWarning(client_id, client_name)
