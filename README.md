@@ -7,8 +7,8 @@ REST API for managing clients and keys in [Maskinporten](https://samarbeid.digdi
 
 In these examples, we use the default `python3` distribution on your platform.
 If you need a specific version of python you need to run the command for that
-specific version. Ie. for 3.8 run `python3.9 -m venv .venv` instead to get a
-virtualenv for that version.
+specific version. I.e. for 3.15 run `python3.15 -m venv .venv` instead to get a
+virtual environment for that version.
 
 ### Installing global python dependencies
 
