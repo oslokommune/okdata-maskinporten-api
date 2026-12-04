@@ -74,6 +74,12 @@ class MaskinportenClientOut(BaseModel):
     org: Organization
 
 
+class CreateMaskinportenClientOut(MaskinportenClientOut):
+    # Set when the client isn't pre-approved for its team, meaning that keys
+    # can't be created for it before a waiting period has passed.
+    keys_allowed_from: Optional[OffsetDatetime] = None
+
+
 class DeleteMaskinportenClientIn(BaseModel):
     aws_account: Optional[str]
     aws_region: Optional[str]

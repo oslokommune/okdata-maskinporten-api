@@ -16,6 +16,7 @@ from models import (
     ClientType,
     CreateClientKeyIn,
     CreateClientKeyOut,
+    CreateMaskinportenClientOut,
     DeleteMaskinportenClientIn,
     DeleteMaskinportenClientOut,
     IdPortenClientIn,
@@ -24,7 +25,12 @@ from models import (
     MaskinportenEnvironment,
     Organization,
 )
-from maskinporten_api.audit import audit_log, audit_notify
+from maskinporten_api.audit import (
+    AlertError,
+    alert_unapproved_client,
+    audit_log,
+    audit_notify,
+)
 from maskinporten_api.auto_rotate import disable_auto_rotate, enable_auto_rotate
 from maskinporten_api.db_util import query_all
 from maskinporten_api.keys import create_key
@@ -39,15 +45,22 @@ from maskinporten_api.permissions import (
     client_resource_name,
     create_okdata_permissions,
     delete_okdata_permissions,
+    get_resource_permissions,
     get_team,
+    get_team_by_name,
     get_user_permissions,
+)
+from maskinporten_api.pre_approval import (
+    keys_allowed_from,
+    missing_approvals,
+    pre_approval_env,
 )
 from maskinporten_api.ssm import (
     AssumeRoleAccessDeniedError,
     ForeignAccountSecretsClient,
 )
 from maskinporten_api.util import getenv, sanitize
-from resources.authorizer import AuthInfo, authorize, ServiceClient
+from resources.authorizer import AuthInfo, authorize, keycloak_client, ServiceClient
 from resources.errors import (
     error_message_models,
     ErrorResponse,
@@ -72,10 +85,73 @@ def _unknown_scopes(provider, scopes):
     return [scope for scope in scopes if scope not in known]
 
 
+def _alert_unapproved_client(team_name, user, client_name, env, missing):
+    """Alert about a client that is about to be created without pre-approval.
+
+    Raise an error response if the alert can't be delivered, as no such client
+    should be created without the teams being told.
+    """
+    try:
+        alert_unapproved_client(
+            team_name,
+            user,
+            client_name,
+            env,
+            missing,
+            keys_allowed_from(datetime.now(timezone.utc)),
+        )
+    except (AlertError, ClientError) as e:
+        log_exception(e)
+        raise ErrorResponse(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "The client needs pre-approval, and the required alert about that "
+            "could not be sent. No client was created; please try again later.",
+        )
+
+
+def _check_waiting_period(client, env, resource_name):
+    """Raise an error response if keys can't be created for `client` yet.
+
+    Keys can be created when the waiting period for the client is over, or
+    right away if one of its teams is pre-approved for what the client gives
+    access to.
+    """
+    if env != pre_approval_env():
+        return
+
+    allowed_from = keys_allowed_from(datetime.fromisoformat(client["created"]))
+
+    if datetime.now(timezone.utc) >= allowed_from:
+        return
+
+    auth_header = ServiceClient(keycloak_client()).authorization_header
+    team_names = {
+        team_name
+        for permission in get_resource_permissions(resource_name, auth_header)
+        for team_name in permission["teams"]
+    }
+
+    for team_name in team_names:
+        team = get_team_by_name(team_name, auth_header)
+
+        if not missing_approvals(
+            team["id"], client["integration_type"], client["scopes"]
+        ):
+            return
+
+    raise ErrorResponse(
+        status.HTTP_409_CONFLICT,
+        "Keys can't be created for this client until {:%Y-%m-%d %H:%M}, since "
+        "it isn't pre-approved for its team. Contact Dataspeilet to get the "
+        "team pre-approved.".format(allowed_from),
+    )
+
+
 @router.post(
     "",
     status_code=status.HTTP_201_CREATED,
-    response_model=MaskinportenClientOut,
+    response_model=CreateMaskinportenClientOut,
+    response_model_exclude_none=True,
     responses=error_message_models(
         status.HTTP_400_BAD_REQUEST,
         status.HTTP_401_UNAUTHORIZED,
@@ -145,6 +221,23 @@ def create_client(
     except UnsupportedEnvironmentError as e:
         raise ErrorResponse(status.HTTP_400_BAD_REQUEST, str(e))
 
+    missing = (
+        missing_approvals(team["id"], client_in.client_type, client_in.scopes or [])
+        if client_in.env == pre_approval_env()
+        else []
+    )
+
+    if missing:
+        _alert_unapproved_client(
+            team_name,
+            auth_info.principal_id,
+            maskinporten_client.make_client_name(
+                client_in.env, team_name, client_in.provider, client_in.integration
+            ),
+            client_in.env,
+            missing,
+        )
+
     new_client = (
         maskinporten_client.create_idporten_client(
             client_in.env,
@@ -194,7 +287,17 @@ def create_client(
         "Client created", new_client["client_name"], client_in.env, new_client_scopes
     )
 
-    return MaskinportenClientOut.model_validate({**new_client, "org": client_in.org})
+    return CreateMaskinportenClientOut.model_validate(
+        {
+            **new_client,
+            "org": client_in.org,
+            "keys_allowed_from": (
+                keys_allowed_from(datetime.fromisoformat(new_client["created"]))
+                if missing
+                else None
+            ),
+        }
+    )
 
 
 @router.get(
@@ -402,6 +505,8 @@ def create_client_key(
                 status.HTTP_404_NOT_FOUND, f"No client with ID {client_id}"
             )
         raise
+
+    _check_waiting_period(client, env, resource_name)
 
     send_to_aws = body.destination_aws_account and body.destination_aws_region
 
