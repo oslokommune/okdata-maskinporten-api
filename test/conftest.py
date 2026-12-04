@@ -30,6 +30,11 @@ def mock_ssm():
             Value="http://hooks.slack.arpa/services/123",
             Type="SecureString",
         )
+        ssm_client.put_parameter(
+            Name="/dataplatform/slack/maskinporten-api-pre-approval-slack-webhook",
+            Value="http://hooks.slack.arpa/services/456",
+            Type="SecureString",
+        )
 
         for org in Organization:
             for env in MaskinportenEnvironment:
