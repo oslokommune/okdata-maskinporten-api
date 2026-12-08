@@ -36,7 +36,7 @@ class AlertError(Exception):
     """Raised when an alert can't be delivered."""
 
 
-def audit_log(item_id, action, user, scopes=None, key_id=None):
+def audit_log(item_id, action, user, scopes=None, key_id=None, team_id=None):
     """Add a log entry to the API's audit trail."""
 
     dynamodb = boto3.resource("dynamodb", region_name="eu-west-1")
@@ -51,6 +51,7 @@ def audit_log(item_id, action, user, scopes=None, key_id=None):
                 "User": user,
                 **({"Scopes": ",".join(scopes)} if scopes else {}),
                 **({"KeyId": key_id} if key_id else {}),
+                **({"TeamId": team_id} if team_id else {}),
             }
         )
     except ClientError as e:
@@ -236,3 +237,15 @@ def audit_log_for_client(env, client_id):
             client_resource_name(env, client_id),
         ),
     )
+
+
+def client_team_id(env, client_id):
+    """Return the ID of the team that the client `client_id` was created for.
+
+    Return `None` if the team isn't on record.
+    """
+    for entry in audit_log_for_client(env, client_id):
+        if entry["Action"] == "create" and "TeamId" in entry:
+            return entry["TeamId"]
+
+    return None

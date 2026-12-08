@@ -30,6 +30,7 @@ from maskinporten_api.audit import (
     alert_unapproved_client,
     audit_log,
     audit_notify,
+    client_team_id,
 )
 from maskinporten_api.auto_rotate import disable_auto_rotate, enable_auto_rotate
 from maskinporten_api.db_util import query_all
@@ -45,9 +46,7 @@ from maskinporten_api.permissions import (
     client_resource_name,
     create_okdata_permissions,
     delete_okdata_permissions,
-    get_resource_permissions,
     get_team,
-    get_team_by_name,
     get_user_permissions,
 )
 from maskinporten_api.pre_approval import (
@@ -60,7 +59,7 @@ from maskinporten_api.ssm import (
     ForeignAccountSecretsClient,
 )
 from maskinporten_api.util import getenv, sanitize
-from resources.authorizer import AuthInfo, authorize, keycloak_client, ServiceClient
+from resources.authorizer import AuthInfo, authorize, ServiceClient
 from resources.errors import (
     error_message_models,
     ErrorResponse,
@@ -109,12 +108,12 @@ def _alert_unapproved_client(team_name, user, client_name, env, missing):
         )
 
 
-def _check_waiting_period(client, env, resource_name):
+def _check_waiting_period(client, env):
     """Raise an error response if keys can't be created for `client` yet.
 
-    Keys can be created when the waiting period for the client is over, or
-    right away if one of its teams is pre-approved for what the client gives
-    access to.
+    Keys can be created when the waiting period for the client is over, or right
+    away if the team it was created for is pre-approved for what the client
+    gives access to.
     """
     if env != pre_approval_env():
         return
@@ -124,20 +123,12 @@ def _check_waiting_period(client, env, resource_name):
     if datetime.now(timezone.utc) >= allowed_from:
         return
 
-    auth_header = ServiceClient(keycloak_client()).authorization_header
-    team_names = {
-        team_name
-        for permission in get_resource_permissions(resource_name, auth_header)
-        for team_name in permission["teams"]
-    }
+    team_id = client_team_id(env, client["client_id"])
 
-    for team_name in team_names:
-        team = get_team_by_name(team_name, auth_header)
-
-        if not missing_approvals(
-            team["id"], client["integration_type"], client["scopes"]
-        ):
-            return
+    if team_id and not missing_approvals(
+        team_id, client["integration_type"], client["scopes"]
+    ):
+        return
 
     raise ErrorResponse(
         status.HTTP_409_CONFLICT,
@@ -282,6 +273,7 @@ def create_client(
         action="create",
         user=auth_info.principal_id,
         scopes=new_client_scopes,
+        team_id=team["id"],
     )
     audit_notify(
         "Client created", new_client["client_name"], client_in.env, new_client_scopes
@@ -506,7 +498,7 @@ def create_client_key(
             )
         raise
 
-    _check_waiting_period(client, env, resource_name)
+    _check_waiting_period(client, env)
 
     send_to_aws = body.destination_aws_account and body.destination_aws_region
 

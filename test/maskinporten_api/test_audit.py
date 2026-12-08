@@ -11,7 +11,10 @@ from maskinporten_api.audit import (
     _format_time,
     _unapproved_client_payload,
     alert_unapproved_client,
+    audit_log,
+    client_team_id,
 )
+from maskinporten_api.permissions import client_resource_name
 
 SLACK_WEBHOOK_KEY = "/dataplatform/slack/maskinporten-api-pre-approval-slack-webhook"
 SLACK_WEBHOOK_URL = "http://hooks.slack.arpa/services/456"
@@ -128,3 +131,21 @@ def test_unapproved_client_payload_verbatim():
     # text object is marked as verbatim.
     for text_object in (team, user, client, missing["text"]):
         assert text_object["verbatim"] is True
+
+
+def test_client_team_id(mock_dynamodb):
+    resource_name = client_resource_name("test", "some-client")
+    audit_log(resource_name, "create", "janedoe", scopes=["foo:bar"], team_id="abc123")
+    audit_log(resource_name, "add-key", "janedoe", key_id="some-key")
+    audit_log(client_resource_name("test", "other-client"), "create", "janedoe")
+
+    assert client_team_id("test", "some-client") == "abc123"
+
+
+def test_client_team_id_not_on_record(mock_dynamodb):
+    resource_name = client_resource_name("test", "some-client")
+    audit_log(resource_name, "create", "janedoe", scopes=["foo:bar"])
+    audit_log(resource_name, "add-key", "janedoe", key_id="some-key")
+
+    assert client_team_id("test", "some-client") is None
+    assert client_team_id("test", "unknown-client") is None
