@@ -35,7 +35,7 @@ def error_message_models(*status_codes) -> Dict:
 def pydantic_error_to_str(err):
     # Tailor made message for the case when an invalid Maskinporten environment
     # is given.
-    location = ".".join(err["loc"])
+    location = ".".join(map(str, err["loc"]))
 
     if err["loc"] == ("path", "env"):
         return "{}: Unsupported Maskinporten environment. Must be one of: {}".format(
