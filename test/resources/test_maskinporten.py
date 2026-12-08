@@ -7,11 +7,7 @@ import requests_mock
 from boto3.dynamodb.conditions import Key
 from freezegun import freeze_time
 
-from maskinporten_api.audit import (
-    _slack_message_payload,
-    _unapproved_client_payload,
-    audit_log,
-)
+from maskinporten_api.audit import _slack_message_payload, _unapproved_client_payload
 from maskinporten_api.auto_rotate import clients_to_rotate
 from maskinporten_api.maskinporten_client import EnvConfig, _jwk_ensure_use_sig
 from maskinporten_api.permissions import client_resource_name
@@ -108,7 +104,6 @@ def test_create_client(
         "Items"
     ][0]
     assert audit_log_entry["Action"] == "create"
-    assert audit_log_entry["TeamId"] == team_id
 
     assert audit_notify_matcher.last_request.json() == _slack_message_payload(
         "Client created",
@@ -1147,28 +1142,25 @@ def test_create_client_key_return_to_client(
 # The client in `maskinporten_get_client_response` was created on Wednesday
 # 2021-09-15 at 10:20 local time.
 @pytest.mark.parametrize(
-    "now,team_on_record,preapproved,allowed",
+    "now,preapproved,allowed",
     [
         # In the waiting period.
-        ("2021-09-15T12:00:00+02:00", True, False, False),
-        ("2021-09-16T10:20:00+02:00", True, False, False),
+        ("2021-09-15T12:00:00+02:00", False, False),
+        ("2021-09-16T10:20:00+02:00", False, False),
         # In the waiting period, but pre-approved.
-        ("2021-09-15T12:00:00+02:00", True, True, True),
-        # Pre-approved, but it's unknown which team the client was created for.
-        ("2021-09-15T12:00:00+02:00", False, True, False),
+        ("2021-09-15T12:00:00+02:00", True, True),
         # The waiting period is over.
-        ("2021-09-16T10:21:00+02:00", True, False, True),
-        ("2021-09-16T10:21:00+02:00", False, False, True),
+        ("2021-09-16T10:21:00+02:00", False, True),
     ],
 )
 def test_create_client_key_waiting_period(
     now,
-    team_on_record,
     preapproved,
     allowed,
     maskinporten_create_client_key_response,
     maskinporten_get_client_response,
     maskinporten_list_client_keys_response,
+    user_team_response,
     mock_authorizer,
     mock_ssm,
     mock_client,
@@ -1176,13 +1168,6 @@ def test_create_client_key_waiting_period(
     pre_approval_in_test,
 ):
     client_id = "d1427568-1eba-1bf2-59ed-1c4af065f30e"
-
-    audit_log(
-        client_resource_name("test", client_id),
-        "create",
-        "janedoe",
-        team_id=team_id if team_on_record else None,
-    )
 
     if preapproved:
         preapprove(mock_dynamodb, maskinporten_get_client_response["scopes"])
@@ -1203,6 +1188,16 @@ def test_create_client_key_waiting_period(
             f"{CLIENTS_ENDPOINT}/{client_id}/jwks",
             json=maskinporten_create_client_key_response,
         )
+        permissions_matcher = rm.get(
+            "{}/permissions/{}".format(
+                OKDATA_PERMISSION_API_URL, client_resource_name("test", client_id)
+            ),
+            json=[{"teams": [user_team_response["name"]]}],
+        )
+        rm.get(
+            f"{OKDATA_PERMISSION_API_URL}/teams/name/{user_team_response['name']}",
+            json=user_team_response,
+        )
 
         res = mock_client.post(
             f"/clients/test/{client_id}/keys",
@@ -1222,6 +1217,9 @@ def test_create_client_key_waiting_period(
         )
         assert not create_key_matcher.called
 
+    # The team is only looked up for clients in their waiting period.
+    assert permissions_matcher.called == (now < "2021-09-16T10:21")
+
 
 @pytest.mark.parametrize("preapproved", [False, True])
 # Half an hour after the client in `idporten_client_response` was created.
@@ -1230,6 +1228,7 @@ def test_create_client_key_waiting_period_idporten(
     preapproved,
     maskinporten_create_client_key_response,
     maskinporten_list_client_keys_response,
+    user_team_response,
     mock_authorizer,
     mock_ssm,
     mock_client,
@@ -1238,10 +1237,6 @@ def test_create_client_key_waiting_period_idporten(
 ):
     client_id = "d1427568-1eba-1bf2-59ed-1c4af065f30e"
     client = idporten_client_response(client_id, "my-team-idporten-testing")
-
-    audit_log(
-        client_resource_name("test", client_id), "create", "janedoe", team_id=team_id
-    )
 
     # Being pre-approved for the client's scopes isn't enough, as ID-porten
     # clients are pre-approved as a whole.
@@ -1259,6 +1254,16 @@ def test_create_client_key_waiting_period_idporten(
         create_key_matcher = rm.post(
             f"{CLIENTS_ENDPOINT}/{client_id}/jwks",
             json=maskinporten_create_client_key_response,
+        )
+        rm.get(
+            "{}/permissions/{}".format(
+                OKDATA_PERMISSION_API_URL, client_resource_name("test", client_id)
+            ),
+            json=[{"teams": [user_team_response["name"]]}],
+        )
+        rm.get(
+            f"{OKDATA_PERMISSION_API_URL}/teams/name/{user_team_response['name']}",
+            json=user_team_response,
         )
 
         res = mock_client.post(
