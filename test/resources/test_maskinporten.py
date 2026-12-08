@@ -349,6 +349,24 @@ def test_create_client_invalid_team_id(
     )
 
 
+def test_create_client_invalid_redirect_uri(
+    idporten_create_client_body,
+    mock_authorizer,
+    mock_ssm,
+    mock_client,
+):
+    body = idporten_create_client_body
+    body["redirect_uris"] = ["http://localhost", "not a URI"]
+
+    res = mock_client.post(
+        "/clients",
+        json=body,
+        headers={"Authorization": get_mock_user("janedoe").bearer_token},
+    )
+    assert res.status_code == 400
+    assert res.json()["message"].startswith("body.redirect_uris.1: ")
+
+
 def test_create_client_no_scopes(
     maskinporten_create_client_body,
     mock_authorizer,
