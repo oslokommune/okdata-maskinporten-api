@@ -15,6 +15,7 @@ from models.models import (
     Organization,
     Provider,
     Scope,
+    UpdateClientIn,
 )
 
 __all__ = [
@@ -34,4 +35,5 @@ __all__ = [
     "Organization",
     "Provider",
     "Scope",
+    "UpdateClientIn",
 ]

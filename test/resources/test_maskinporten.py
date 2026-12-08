@@ -78,6 +78,7 @@ def test_create_client(
         "last_updated": "2021-09-15T10:20:43+02:00",
         "active": True,
         "org": "dig",
+        "integration_type": "maskinporten",
     }
     assert created_client == client
 
@@ -153,6 +154,10 @@ def test_create_client_idporten(
         "last_updated": "2024-01-01T20:00:00+00:00",
         "active": True,
         "org": "dig",
+        "integration_type": "idporten",
+        "frontchannel_logout_uri": "http://localhost:8000/auth/logout",
+        "redirect_uris": ["http://localhost:8000/auth/callback"],
+        "post_logout_redirect_uris": ["http://localhost:8000/"],
     }
     assert created_client == client
 
@@ -657,6 +662,7 @@ def test_list_clients(
             "last_updated": "2021-09-15T10:20:43+02:00",
             "active": True,
             "org": "dig",
+            "integration_type": "maskinporten",
         }
     ]
 
@@ -712,6 +718,406 @@ def test_list_clients_validation_error(
         response.json()["message"]
         == "path.env: Unsupported Maskinporten environment. Must be one of: test, prod"
     )
+
+
+@pytest.fixture
+def idporten_get_client_response():
+    return {
+        **idporten_client_response(
+            "d1427568-1eba-1bf2-59ed-1c4af065f30e", "Oslo kommune - Testing - test"
+        ),
+        "redirect_uris": [
+            "http://localhost:8000/auth/callback",
+            "https://example.org/old",
+        ],
+    }
+
+
+def test_update_client(
+    idporten_get_client_response, mock_authorizer, mock_ssm, mock_client, mock_dynamodb
+):
+    env = "test"
+    client = idporten_get_client_response
+    client_id = client["client_id"]
+    updated_client = {
+        **client,
+        "frontchannel_logout_uri": "https://example.org/logout",
+        "redirect_uris": [
+            "http://localhost:8000/auth/callback",
+            "https://example.org/",
+        ],
+        "last_updated": "2024-02-01T20:00:00.000Z",
+    }
+    changes = [
+        "frontchannel_logout_uri: changed from http://localhost:8000/auth/logout to "
+        "https://example.org/logout",
+        "redirect_uris: removed https://example.org/old",
+        "redirect_uris: added https://example.org/",
+    ]
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+        rm.get(f"{CLIENTS_ENDPOINT}/{client_id}", json=client)
+        update_matcher = rm.put(f"{CLIENTS_ENDPOINT}/{client_id}", json=updated_client)
+        audit_notify_matcher = rm.post(SLACK_WEBHOOK_URL)
+
+        res = mock_client.patch(
+            f"/clients/{env}/{client_id}",
+            json={
+                "frontchannel_logout_uri": "https://example.org/logout",
+                "redirect_uris": {
+                    "add": ["https://example.org"],
+                    "remove": ["https://example.org/old"],
+                },
+            },
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    assert res.status_code == 200
+    assert res.json() == {
+        "client_id": client_id,
+        "client_name": "Oslo kommune - Testing - test",
+        "description": "Test client",
+        "scopes": ["openid", "profile"],
+        "created": "2024-01-01T20:00:00+00:00",
+        "last_updated": "2024-02-01T20:00:00+00:00",
+        "active": True,
+        "org": "dig",
+        "integration_type": "idporten",
+        "frontchannel_logout_uri": "https://example.org/logout",
+        "redirect_uris": [
+            "http://localhost:8000/auth/callback",
+            "https://example.org/",
+        ],
+        "post_logout_redirect_uris": ["http://localhost:8000/"],
+    }
+
+    # The whole client must be sent back, also the parts that aren't changed,
+    # as Digdir otherwise would drop them.
+    assert update_matcher.last_request.json() == {
+        field: value
+        for field, value in updated_client.items()
+        if field not in ("created", "last_updated")
+    }
+
+    table = mock_dynamodb.Table("maskinporten-audit-trail")
+    audit_log_entry = table.query(
+        KeyConditionExpression=Key("Id").eq(client_resource_name(env, client_id))
+    )["Items"][0]
+    assert audit_log_entry["Action"] == "update"
+    assert audit_log_entry["User"] == "janedoe"
+    assert audit_log_entry["Changes"] == changes
+
+    assert audit_notify_matcher.last_request.json() == _slack_message_payload(
+        "Client updated", client["client_name"], env, client["scopes"], changes
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        # Already as asked for.
+        {
+            "redirect_uris": {
+                "add": ["http://localhost:8000/auth/callback"],
+                "remove": ["http://localhost:8000/gone"],
+            },
+            "post_logout_redirect_uris": {"add": [], "remove": []},
+            "frontchannel_logout_uri": "http://localhost:8000/auth/logout",
+        },
+    ],
+)
+def test_update_client_no_changes(
+    idporten_get_client_response,
+    mock_authorizer,
+    mock_ssm,
+    mock_client,
+    mock_dynamodb,
+    body,
+):
+    client = idporten_get_client_response
+    client_id = client["client_id"]
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+        rm.get(f"{CLIENTS_ENDPOINT}/{client_id}", json=client)
+        update_matcher = rm.put(f"{CLIENTS_ENDPOINT}/{client_id}")
+        audit_notify_matcher = rm.post(SLACK_WEBHOOK_URL)
+
+        res = mock_client.patch(
+            f"/clients/test/{client_id}",
+            json=body,
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    assert res.status_code == 200
+    assert res.json()["redirect_uris"] == client["redirect_uris"]
+    assert not update_matcher.called
+    assert not audit_notify_matcher.called
+    assert not mock_dynamodb.Table("maskinporten-audit-trail").scan()["Items"]
+
+
+def test_update_client_keeps_existing_uris_as_they_are(
+    idporten_get_client_response, mock_authorizer, mock_ssm, mock_client, mock_dynamodb
+):
+    # Neither of these come out the same if they're parsed as URLs and written
+    # back, so this fails if the existing URIs aren't passed on untouched.
+    existing_uris = ["https://Example.org", "http://localhost:8000"]
+    client = {**idporten_get_client_response, "redirect_uris": existing_uris}
+    client_id = client["client_id"]
+    new_uris = [*existing_uris, "https://example.org/callback"]
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+        rm.get(f"{CLIENTS_ENDPOINT}/{client_id}", json=client)
+        update_matcher = rm.put(
+            f"{CLIENTS_ENDPOINT}/{client_id}",
+            json={**client, "redirect_uris": new_uris},
+        )
+        rm.post(SLACK_WEBHOOK_URL)
+
+        res = mock_client.patch(
+            f"/clients/test/{client_id}",
+            json={"redirect_uris": {"add": ["https://example.org/callback"]}},
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    assert res.status_code == 200
+    assert update_matcher.last_request.json()["redirect_uris"] == new_uris
+
+
+def test_update_client_client_secret(
+    idporten_get_client_response, mock_authorizer, mock_ssm, mock_client, mock_dynamodb
+):
+    client = {**idporten_get_client_response, "client_secret": "hunter2"}
+    client_id = client["client_id"]
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+        rm.get(f"{CLIENTS_ENDPOINT}/{client_id}", json=client)
+        update_matcher = rm.put(
+            f"{CLIENTS_ENDPOINT}/{client_id}",
+            json={**client, "frontchannel_logout_uri": "https://example.org/logout"},
+        )
+        rm.post(SLACK_WEBHOOK_URL)
+
+        with patch.object(maskinporten.logger, "info") as log_info:
+            res = mock_client.patch(
+                f"/clients/test/{client_id}",
+                json={"frontchannel_logout_uri": "https://example.org/logout"},
+                headers={"Authorization": get_mock_user("janedoe").bearer_token},
+            )
+
+    assert res.status_code == 200
+    # The secret is neither logged nor sent back to Digdir.
+    assert "hunter2" not in str(log_info.call_args_list)
+    assert "sso_disabled" in str(log_info.call_args_list)
+    assert "client_secret" not in update_matcher.last_request.json()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"redirect_uris": {"add": ["https://example.com/callback"]}},
+        {"post_logout_redirect_uris": {"add": ["https://example.com"]}},
+        {"frontchannel_logout_uri": "https://example.com/logout"},
+        # One URI on a new domain is enough.
+        {
+            "redirect_uris": {
+                "add": ["https://app.example.org/new", "https://example.com/callback"]
+            }
+        },
+        # These only look like they belong to the client's domain or localhost.
+        {"redirect_uris": {"add": ["https://app.example.org.example.com/callback"]}},
+        {"redirect_uris": {"add": ["https://app.example.org@example.com/callback"]}},
+        {"redirect_uris": {"add": ["http://localhost.example.com/callback"]}},
+    ],
+)
+def test_update_client_new_domain(
+    idporten_get_client_response,
+    mock_authorizer,
+    mock_ssm,
+    mock_client,
+    mock_dynamodb,
+    body,
+):
+    client = {
+        **idporten_get_client_response,
+        "redirect_uris": ["https://app.example.org/callback"],
+    }
+    client_id = client["client_id"]
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+        rm.get(f"{CLIENTS_ENDPOINT}/{client_id}", json=client)
+        update_matcher = rm.put(f"{CLIENTS_ENDPOINT}/{client_id}")
+        audit_notify_matcher = rm.post(SLACK_WEBHOOK_URL)
+
+        res = mock_client.patch(
+            f"/clients/test/{client_id}",
+            json=body,
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    assert res.status_code == 400
+    message = res.json()["message"]
+    assert "example.com/" in message
+    assert "https://app.example.org/new" not in message
+    assert "Please contact Dataspeilet" in message
+    assert not update_matcher.called
+    assert not audit_notify_matcher.called
+    assert not mock_dynamodb.Table("maskinporten-audit-trail").scan()["Items"]
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        # A new path, a new subdomain and the domain itself.
+        "https://app.example.org/new",
+        "https://other.example.org/callback",
+        "https://example.org/callback",
+        # The domain of the client's post logout redirect URI.
+        "https://app.example.net/callback",
+        # Always allowed, as it leads to the user's own machine.
+        "http://localhost:3000/callback",
+    ],
+)
+def test_update_client_allowed_domain(
+    idporten_get_client_response,
+    mock_authorizer,
+    mock_ssm,
+    mock_client,
+    mock_dynamodb,
+    uri,
+):
+    old_uri = "https://app.example.org/callback"
+    client = {
+        **idporten_get_client_response,
+        "frontchannel_logout_uri": "https://app.example.org/logout",
+        "redirect_uris": [old_uri],
+        "post_logout_redirect_uris": ["https://example.net/"],
+    }
+    client_id = client["client_id"]
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+        rm.get(f"{CLIENTS_ENDPOINT}/{client_id}", json=client)
+        update_matcher = rm.put(
+            f"{CLIENTS_ENDPOINT}/{client_id}", json={**client, "redirect_uris": [uri]}
+        )
+        rm.post(SLACK_WEBHOOK_URL)
+
+        res = mock_client.patch(
+            f"/clients/test/{client_id}",
+            # The old URI is replaced, to see that its domain is still known.
+            json={"redirect_uris": {"add": [uri], "remove": [old_uri]}},
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    assert res.status_code == 200
+    assert update_matcher.last_request.json()["redirect_uris"] == [uri]
+
+
+@pytest.mark.parametrize(
+    "uri,domain",
+    [
+        ("https://www.example.org/callback", "example.org"),
+        ("https://Example.org", "example.org"),
+        ("https://tjeneste.oslo.kommune.no/callback", "oslo.kommune.no"),
+        # Anyone can get a name under "azurewebsites.net".
+        ("https://foo.azurewebsites.net/callback", "foo.azurewebsites.net"),
+        ("http://localhost:8000/callback", "localhost"),
+        ("http://127.0.0.1:8000/callback", "127.0.0.1"),
+        ("http://[::1]:8000/callback", "::1"),
+        ("None", None),
+    ],
+)
+def test_domain(uri, domain):
+    assert maskinporten._domain(uri) == domain
+
+
+def test_update_client_not_idporten(
+    maskinporten_get_client_response, mock_authorizer, mock_ssm, mock_client
+):
+    client_id = maskinporten_get_client_response["client_id"]
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+        rm.get(f"{CLIENTS_ENDPOINT}/{client_id}", json=maskinporten_get_client_response)
+        update_matcher = rm.put(f"{CLIENTS_ENDPOINT}/{client_id}")
+
+        res = mock_client.patch(
+            f"/clients/test/{client_id}",
+            json={"frontchannel_logout_uri": "https://example.org/logout"},
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    assert res.status_code == 400
+    assert res.json()["message"] == "Only ID-porten clients can be updated"
+    assert not update_matcher.called
+
+
+def test_update_client_not_found(mock_authorizer, mock_ssm, mock_client):
+    client_id = "d1427568-1eba-1bf2-59ed-1c4af065f30e"
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        mock_access_token_generation_requests(rm)
+        rm.get(f"{CLIENTS_ENDPOINT}/{client_id}", status_code=404)
+
+        res = mock_client.patch(
+            f"/clients/test/{client_id}",
+            json={"frontchannel_logout_uri": "https://example.org/logout"},
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    assert res.status_code == 404
+    assert res.json()["message"] == f"No client with ID {client_id}"
+
+
+def test_update_client_no_write_permission(mock_authorizer, mock_ssm, mock_client):
+    client_id = "d1427568-1eba-1bf2-59ed-1c4af065f30e"
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        get_matcher = rm.get(f"{CLIENTS_ENDPOINT}/{client_id}")
+
+        res = mock_client.patch(
+            f"/clients/test/{client_id}",
+            json={"frontchannel_logout_uri": "https://example.org/logout"},
+            headers={"Authorization": get_mock_user("homersimpson").bearer_token},
+        )
+
+    assert res.status_code == 403
+    assert not get_matcher.called
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Scopes can't be changed, and Digdir has no client URIs.
+        {"scopes": ["openid", "profile", "eidas"]},
+        {"client_uri": "https://example.org"},
+        # URI lists are changed by adding and removing, never by replacing.
+        {"redirect_uris": ["https://example.org/callback"]},
+        {"redirect_uris": {"added": ["https://example.org/callback"]}},
+        {"redirect_uris": {"add": ["not a URI"]}},
+        {"frontchannel_logout_uri": "not a URI"},
+    ],
+)
+def test_update_client_invalid_body(mock_authorizer, mock_ssm, mock_client, body):
+    client_id = "d1427568-1eba-1bf2-59ed-1c4af065f30e"
+
+    with requests_mock.Mocker(real_http=True) as rm:
+        get_matcher = rm.get(f"{CLIENTS_ENDPOINT}/{client_id}")
+
+        res = mock_client.patch(
+            f"/clients/test/{client_id}",
+            json=body,
+            headers={"Authorization": get_mock_user("janedoe").bearer_token},
+        )
+
+    assert res.status_code == 400
+    assert not get_matcher.called
 
 
 def test_delete_client(

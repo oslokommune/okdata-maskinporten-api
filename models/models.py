@@ -72,12 +72,37 @@ class MaskinportenClientOut(BaseModel):
     last_updated: OffsetDatetime
     active: bool
     org: Organization
+    integration_type: Optional[str] = None
+
+    # Only set for ID-porten clients. These are plain strings in order to pass
+    # the URIs on exactly as they're registered.
+    frontchannel_logout_uri: Optional[str] = None
+    redirect_uris: Optional[list[str]] = None
+    post_logout_redirect_uris: Optional[list[str]] = None
 
 
 class CreateMaskinportenClientOut(MaskinportenClientOut):
     # Set when the client isn't pre-approved for its team, meaning that keys
     # can't be created for it before a waiting period has passed.
     keys_allowed_from: Optional[OffsetDatetime] = None
+
+
+class UriListChangesIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    add: list[AnyHttpUrl] = []
+    # Plain strings, since these must match the registered URIs exactly.
+    remove: list[str] = []
+
+
+class UpdateClientIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    org: Optional[Organization] = Organization.dig
+
+    frontchannel_logout_uri: Optional[AnyHttpUrl] = None
+    redirect_uris: Optional[UriListChangesIn] = None
+    post_logout_redirect_uris: Optional[UriListChangesIn] = None
 
 
 class DeleteMaskinportenClientIn(BaseModel):
@@ -122,6 +147,7 @@ class AuditLogEntry(BaseModel):
     user: str
     scopes: Union[list[str], None]
     key_id: Union[str, None]
+    changes: Union[list[str], None]
 
 
 class Provider(BaseModel):

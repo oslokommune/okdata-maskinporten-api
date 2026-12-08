@@ -26,6 +26,7 @@ setup(
         "mangum>=0.12.4,<1",
         "okdata-aws",
         "okdata-resource-auth>=0.1.4",
+        "publicsuffixlist",
         "pydantic>2,<3",
         "pyjwt>=2.7,<3",
         "python-dateutil",

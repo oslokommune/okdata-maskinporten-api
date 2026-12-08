@@ -1,6 +1,10 @@
+import ipaddress
+import json
 import logging
 import os
 from datetime import datetime, timezone
+from functools import cache
+from urllib.parse import urlsplit
 
 import boto3
 import requests
@@ -8,6 +12,7 @@ from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, Path, status
 from fastapi.responses import JSONResponse
 from okdata.aws.logging import log_exception
+from publicsuffixlist import PublicSuffixList
 from pydantic import ValidationError
 
 from models import (
@@ -24,6 +29,7 @@ from models import (
     MaskinportenClientOut,
     MaskinportenEnvironment,
     Organization,
+    UpdateClientIn,
 )
 from maskinporten_api.audit import (
     AlertError,
@@ -145,6 +151,96 @@ def _check_waiting_period(client, env, resource_name):
         "it isn't pre-approved for its team. Contact Dataspeilet to get the "
         "team pre-approved.".format(allowed_from),
     )
+
+
+def _client_changes(client, body):
+    """Return what `body` changes in `client`.
+
+    The result is a tuple of the changed fields with their new values, and a
+    description of every change.
+    """
+    fields = {}
+    descriptions = []
+
+    old = client.get("frontchannel_logout_uri")
+    new = body.frontchannel_logout_uri
+
+    if new is not None and str(new) != old:
+        fields["frontchannel_logout_uri"] = str(new)
+        descriptions.append(f"frontchannel_logout_uri: changed from {old} to {new}")
+
+    for field in ("redirect_uris", "post_logout_redirect_uris"):
+        uri_changes = getattr(body, field)
+
+        if uri_changes is None:
+            continue
+
+        old = client.get(field) or []
+        kept = [uri for uri in old if uri not in uri_changes.remove]
+        added = [
+            uri for uri in dict.fromkeys(map(str, uri_changes.add)) if uri not in kept
+        ]
+
+        if added or len(kept) < len(old):
+            fields[field] = [*kept, *added]
+            descriptions += [
+                f"{field}: removed {uri}" for uri in old if uri not in kept
+            ]
+            descriptions += [f"{field}: added {uri}" for uri in added]
+
+    return fields, descriptions
+
+
+@cache
+def _public_suffix_list():
+    # Parsing the list takes a moment, so it's put off until it's needed.
+    return PublicSuffixList()
+
+
+def _domain(uri):
+    """Return the registrable domain of the host in `uri`.
+
+    That's the part of a host name that has a single owner: "example.org" for
+    "www.example.org", but "foo.azurewebsites.net" for itself, since anyone can
+    get a name under "azurewebsites.net". Hosts that aren't in such a domain,
+    like IP addresses and "localhost", are returned as they are.
+
+    Return `None` if `uri` has no host.
+    """
+    try:
+        host = urlsplit(uri).hostname
+    except ValueError:
+        return None
+
+    if not host:
+        return None
+
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return _public_suffix_list().privatesuffix(host) or host
+
+    return host
+
+
+def _uris(client):
+    """Return the URIs of `client`, which may be just some of its fields."""
+    return [
+        *filter(None, [client.get("frontchannel_logout_uri")]),
+        *(client.get("redirect_uris") or []),
+        *(client.get("post_logout_redirect_uris") or []),
+    ]
+
+
+def _uris_on_new_domains(client, fields):
+    """Return the URIs in `fields` on domains that `client` doesn't use yet.
+
+    `fields` are the fields that `client` is to be updated with. URIs on
+    "localhost" are never among them, as those lead to the user's own machine.
+    """
+    known = {"localhost", *map(_domain, _uris(client))}
+
+    return [uri for uri in dict.fromkeys(_uris(fields)) if _domain(uri) not in known]
 
 
 @router.post(
@@ -304,6 +400,7 @@ def create_client(
     "/{env}",
     status_code=status.HTTP_200_OK,
     response_model=list[MaskinportenClientOut],
+    response_model_exclude_none=True,
     responses=error_message_models(
         status.HTTP_401_UNAUTHORIZED,
         status.HTTP_403_FORBIDDEN,
@@ -347,6 +444,92 @@ def list_clients(
                 )
 
     return clients
+
+
+@router.patch(
+    "/{env}/{client_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=MaskinportenClientOut,
+    response_model_exclude_none=True,
+    responses=error_message_models(
+        status.HTTP_400_BAD_REQUEST,
+        status.HTTP_401_UNAUTHORIZED,
+        status.HTTP_403_FORBIDDEN,
+        status.HTTP_404_NOT_FOUND,
+    ),
+)
+def update_client(
+    body: UpdateClientIn,
+    env: MaskinportenEnvironment,
+    client_id: str = Path(..., pattern=r"^[0-9a-f-]+$"),
+    auth_info: AuthInfo = Depends(),
+):
+    resource_name = client_resource_name(env, client_id)
+
+    authorize(
+        auth_info,
+        scope="maskinporten:client:write",
+        resource=resource_name,
+    )
+
+    try:
+        maskinporten_client = MaskinportenClient(body.org, env)
+    except UnsupportedEnvironmentError as e:
+        raise ErrorResponse(status.HTTP_400_BAD_REQUEST, str(e))
+
+    try:
+        client = maskinporten_client.get_client(client_id).json()
+    except requests.HTTPError as e:
+        if e.response.status_code == status.HTTP_404_NOT_FOUND:
+            raise ErrorResponse(
+                status.HTTP_404_NOT_FOUND, f"No client with ID {client_id}"
+            )
+        raise
+
+    if client.get("integration_type") != ClientType.idporten:
+        raise ErrorResponse(
+            status.HTTP_400_BAD_REQUEST, "Only ID-porten clients can be updated"
+        )
+
+    fields, changes = _client_changes(client, body)
+
+    if not fields:
+        return MaskinportenClientOut.model_validate({**client, "org": body.org})
+
+    # Someone who gets hold of a team member's account could otherwise send the
+    # logins of a client in use to a site of their own.
+    if new := _uris_on_new_domains(client, fields):
+        raise ErrorResponse(
+            status.HTTP_400_BAD_REQUEST,
+            "URIs on domains that the client doesn't already use can't be "
+            f"added: {', '.join(new)}. Please contact Dataspeilet if the client "
+            "needs a new domain.",
+        )
+
+    # The whole client is replaced on update, so its current configuration is
+    # logged to make it possible to restore by hand if something is lost.
+    logger.info(
+        sanitize(
+            "Updating client {}, currently: {}".format(
+                client_id,
+                json.dumps({k: v for k, v in client.items() if k != "client_secret"}),
+            )
+        )
+    )
+
+    updated_client = maskinporten_client.update_client(client, fields).json()
+
+    audit_log(
+        item_id=resource_name,
+        action="update",
+        user=auth_info.principal_id,
+        changes=changes,
+    )
+    audit_notify(
+        "Client updated", client["client_name"], env, client["scopes"], changes
+    )
+
+    return MaskinportenClientOut.model_validate({**updated_client, "org": body.org})
 
 
 @router.post(

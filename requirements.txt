@@ -66,6 +66,8 @@ okdata-sdk==3.4.0
     # via okdata-aws
 packaging==26.2
     # via deprecation
+publicsuffixlist==1.1.2.20261208
+    # via okdata-maskinporten-api (setup.py)
 pycparser==3.0
     # via cffi
 pydantic==2.14.4

@@ -240,6 +240,36 @@ class MaskinportenClient:
     def get_clients(self):
         return self._request("GET", ["idporten:dcr.read"])
 
+    def update_client(self, client: dict, changes: dict):
+        """Update `client` with `changes`.
+
+        `client` is the client as returned by `get_client`. Digdir replaces the
+        whole client on update, so it's sent back in full with `changes`
+        applied. Fields left out would otherwise be lost.
+        """
+        params = {
+            # Digdir asks for the timestamps to be left out, and a client
+            # secret can't be set this way.
+            **{
+                field: value
+                for field, value in client.items()
+                if field not in ("created", "last_updated", "client_secret")
+            },
+            **changes,
+        }
+
+        try:
+            return self._request(
+                "PUT",
+                ["idporten:dcr.write"],
+                f"/{client['client_id']}",
+                json=params,
+            )
+        except requests.HTTPError as e:
+            if _is_client_error_response(e.response):
+                raise DigdirClientErrorResponse(e.response)
+            raise
+
     def delete_client(self, client_id: str):
         return self._request("DELETE", ["idporten:dcr.write"], f"/{client_id}")
 
