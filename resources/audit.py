@@ -44,6 +44,7 @@ def get_audit_log(
             user=item["User"],
             scopes=item["Scopes"].split(",") if "Scopes" in item else None,
             key_id=item.get("KeyId"),
+            changes=item.get("Changes"),
         )
         for item in audit_log_for_client(env, client_id)
     ]

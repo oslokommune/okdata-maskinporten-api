@@ -141,6 +141,50 @@ def test_create_idporten_client_error(maskinporten_client, client_error_response
             assert str(e) == "Client errors from Digdir's API:\n- error 1\n- error 2"
 
 
+def test_update_client(maskinporten_client):
+    maskinporten_client.client.get_access_token = Mock(return_value="foobar")
+    client = {
+        "client_id": "abc123",
+        "client_name": "Oslo kommune - Testing",
+        "scopes": ["openid", "profile"],
+        "redirect_uris": ["https://example.org/callback"],
+        "client_secret": "hunter2",
+        "created": "2024-01-01T20:00:00.000Z",
+        "last_updated": "2024-01-01T20:00:00.000Z",
+    }
+
+    with requests_mock.Mocker() as rm:
+        matcher = rm.put(f"{CLIENTS_ENDPOINT}/abc123", json={})
+        maskinporten_client.update_client(
+            client, {"redirect_uris": ["https://example.org/new-callback"]}
+        )
+
+    maskinporten_client.client.get_access_token.assert_called_once_with(
+        ["idporten:dcr.write"]
+    )
+    # Everything that isn't changed must be sent back as it was, apart from the
+    # timestamps and the secret.
+    assert matcher.last_request.json() == {
+        "client_id": "abc123",
+        "client_name": "Oslo kommune - Testing",
+        "scopes": ["openid", "profile"],
+        "redirect_uris": ["https://example.org/new-callback"],
+    }
+
+
+def test_update_client_error(maskinporten_client, client_error_response):
+    maskinporten_client.client.get_access_token = Mock(return_value="foobar")
+
+    with requests_mock.Mocker() as rm:
+        rm.put(
+            f"{CLIENTS_ENDPOINT}/abc123", status_code=400, json=client_error_response
+        )
+        with pytest.raises(DigdirClientErrorResponse) as e:
+            maskinporten_client.update_client({"client_id": "abc123"}, {})
+
+    assert e.value.message == "Client errors from Digdir's API:\n- error 1\n- error 2"
+
+
 @pytest.mark.parametrize(
     "exc", [requests.exceptions.ConnectTimeout, requests.exceptions.ReadTimeout]
 )

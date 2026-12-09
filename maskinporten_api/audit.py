@@ -15,6 +15,8 @@ log = logging.getLogger()
 
 _TABLE_NAME = "maskinporten-audit-trail"
 
+_SLACK_TEXT_MAX_LENGTH = 3000
+
 _WEEKDAYS = ["mandag", "tirsdag", "onsdag", "torsdag", "fredag", "lørdag", "søndag"]
 _MONTHS = [
     "januar",
@@ -36,7 +38,7 @@ class AlertError(Exception):
     """Raised when an alert can't be delivered."""
 
 
-def audit_log(item_id, action, user, scopes=None, key_id=None):
+def audit_log(item_id, action, user, scopes=None, key_id=None, changes=None):
     """Add a log entry to the API's audit trail."""
 
     dynamodb = boto3.resource("dynamodb", region_name="eu-west-1")
@@ -51,6 +53,7 @@ def audit_log(item_id, action, user, scopes=None, key_id=None):
                 "User": user,
                 **({"Scopes": ",".join(scopes)} if scopes else {}),
                 **({"KeyId": key_id} if key_id else {}),
+                **({"Changes": changes} if changes else {}),
             }
         )
     except ClientError as e:
@@ -67,7 +70,7 @@ def audit_log(item_id, action, user, scopes=None, key_id=None):
     return db_response
 
 
-def audit_notify(header, client_name, env, scopes):
+def audit_notify(header, client_name, env, scopes, changes=None):
     try:
         notify_endpoint = get_secret(
             "/dataplatform/slack/maskinporten-api-slack-webhook"
@@ -81,7 +84,7 @@ def audit_notify(header, client_name, env, scopes):
     try:
         response = requests.post(
             notify_endpoint,
-            json=_slack_message_payload(header, client_name, env, scopes),
+            json=_slack_message_payload(header, client_name, env, scopes, changes),
             timeout=(3.05, 15),
         )
         response.raise_for_status()
@@ -198,7 +201,17 @@ def _unapproved_client_payload(
     }
 
 
-def _slack_message_payload(header, client_name, env, scopes):
+def _changes_block(changes):
+    """Return a Slack block listing `changes`."""
+    text = "*Changes:*\n{}".format("\n".join(map(_escape, changes)))
+
+    if len(text) > _SLACK_TEXT_MAX_LENGTH:
+        text = text[: _SLACK_TEXT_MAX_LENGTH - 1] + "…"
+
+    return {"type": "section", "text": _verbatim(text)}
+
+
+def _slack_message_payload(header, client_name, env, scopes, changes=None):
     line_separated_scopes = "\n".join(scopes)
     return {
         "blocks": [
@@ -223,6 +236,7 @@ def _slack_message_payload(header, client_name, env, scopes):
                     "text": f"*Scopes:*\n{line_separated_scopes}",
                 },
             },
+            *([_changes_block(changes)] if changes else []),
         ]
     }
 

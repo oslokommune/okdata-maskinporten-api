@@ -9,6 +9,7 @@ from botocore.exceptions import ClientError
 from maskinporten_api.audit import (
     AlertError,
     _format_time,
+    _slack_message_payload,
     _unapproved_client_payload,
     alert_unapproved_client,
 )
@@ -128,3 +129,46 @@ def test_unapproved_client_payload_verbatim():
     # text object is marked as verbatim.
     for text_object in (team, user, client, missing["text"]):
         assert text_object["verbatim"] is True
+
+
+def test_slack_message_payload_changes():
+    args = ("Client updated", "Oslo kommune - Testing", "test", ["openid", "profile"])
+
+    blocks = _slack_message_payload(*args)["blocks"]
+    blocks_with_changes = _slack_message_payload(
+        *args,
+        [
+            "frontchannel_logout_uri: changed from https://a.example to https://b.example",
+            "redirect_uris: added https://example.org/?a=1&b=<!channel>",
+        ],
+    )["blocks"]
+
+    assert blocks_with_changes[:-1] == blocks
+    assert blocks_with_changes[-1] == {
+        "type": "section",
+        "text": {
+            "type": "mrkdwn",
+            "text": (
+                "*Changes:*\n"
+                "frontchannel_logout_uri: changed from https://a.example to https://b.example\n"
+                "redirect_uris: added https://example.org/?a=1&amp;b=&lt;!channel&gt;"
+            ),
+            "verbatim": True,
+        },
+    }
+
+
+def test_slack_message_payload_long_changes():
+    blocks = _slack_message_payload(
+        "Client updated",
+        "Oslo kommune - Testing",
+        "test",
+        ["openid", "profile"],
+        ["redirect_uris: added https://example.org/" + "a" * 5000],
+    )["blocks"]
+    text = blocks[-1]["text"]["text"]
+
+    # Slack rejects the whole message if a text is longer than this.
+    assert len(text) == 3000
+    assert text.startswith("*Changes:*\nredirect_uris: added https://example.org/aaa")
+    assert text.endswith("a…")
